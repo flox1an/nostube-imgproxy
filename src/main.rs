@@ -9,7 +9,7 @@ use tracing::info;
 use nostube_imgproxy::{
     blossom::{BlossomState, CandidateFailureCache},
     cache::janitor_loop,
-    config::{AppCfg, AppState, DEFAULT_BIND_ADDR},
+    config::{env_parsed, AppCfg, AppState, DEFAULT_BIND_ADDR},
     init_crypto_provider,
     server::{create_metrics_router, create_router},
     thumbnail::ThumbnailState,
@@ -38,28 +38,15 @@ async fn main() {
     let thumbnail_state = Arc::new(ThumbnailState::new(cfg.max_ffmpeg_concurrent));
 
     // Keep transient relay failures short-lived while retaining successful lists.
-    let blossom_cache_ttl_hours = std::env::var("BLOSSOM_SERVER_LIST_CACHE_TTL_HOURS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(24);
-    let blossom_failure_cache_ttl = Duration::from_secs(
-        std::env::var("BLOSSOM_SERVER_LIST_FAILURE_CACHE_TTL_SECS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(300),
-    );
-    let blossom_discovery_cache_ttl = Duration::from_secs(
-        std::env::var("BLOSSOM_DISCOVERY_CACHE_TTL_SECS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(3600),
-    );
-    let blossom_discovery_timeout = Duration::from_secs(
-        std::env::var("BLOSSOM_DISCOVERY_TIMEOUT_SECS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(3),
-    );
+    let blossom_cache_ttl_hours = env_parsed("BLOSSOM_SERVER_LIST_CACHE_TTL_HOURS", 24);
+    let blossom_failure_cache_ttl = Duration::from_secs(env_parsed(
+        "BLOSSOM_SERVER_LIST_FAILURE_CACHE_TTL_SECS",
+        300,
+    ));
+    let blossom_discovery_cache_ttl =
+        Duration::from_secs(env_parsed("BLOSSOM_DISCOVERY_CACHE_TTL_SECS", 3600));
+    let blossom_discovery_timeout =
+        Duration::from_secs(env_parsed("BLOSSOM_DISCOVERY_TIMEOUT_SECS", 3));
     let candidate_failure_cache = CandidateFailureCache::new(
         cfg.blossom_negative_not_found_ttl,
         cfg.blossom_negative_permanent_ttl,

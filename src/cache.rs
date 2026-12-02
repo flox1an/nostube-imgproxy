@@ -84,9 +84,7 @@ pub fn derivative_cache_key(route: &str, source: &str, dirs: &Directives) -> Str
 
 /// SHA-256 digest of `bytes`, hex-encoded.
 fn digest(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// `base/<h0h1>/<h2h3>`: the digest's first two hex-char pairs as directory
@@ -175,11 +173,17 @@ fn decorate(
 pub fn fresh_response_headers(
     headers: &mut HeaderMap,
     mime: &str,
-    path: &Path,
+    path: Option<&Path>,
     cache_state: &str,
     policy: ClientCachePolicy,
 ) {
-    decorate(headers, mime, etag_for(path).as_ref(), cache_state, policy);
+    decorate(
+        headers,
+        mime,
+        path.and_then(etag_for).as_ref(),
+        cache_state,
+        policy,
+    );
 }
 
 /// Try to serve a response from cache.
@@ -442,6 +446,28 @@ mod tests {
     use crate::transform::parse_rest;
     use crate::transform::{Resize, ResizeMode};
     use std::time::Duration;
+
+    #[test]
+    fn fresh_headers_only_include_etag_for_persisted_derivatives() {
+        let mut headers = HeaderMap::new();
+        fresh_response_headers(
+            &mut headers,
+            "image/png",
+            None,
+            "miss",
+            ClientCachePolicy::ShortLived,
+        );
+        assert!(!headers.contains_key(header::ETAG));
+
+        fresh_response_headers(
+            &mut headers,
+            "image/png",
+            Some(Path::new("cached.png")),
+            "miss",
+            ClientCachePolicy::Immutable,
+        );
+        assert_eq!(headers[header::ETAG], "\"cached\"");
+    }
 
     fn cfg_with_cache_dir(dir: &Path, ttl: Duration) -> AppCfg {
         AppCfg {

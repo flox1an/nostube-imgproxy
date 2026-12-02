@@ -128,7 +128,7 @@ fn parse_trusted_proxies(raw: &str) -> Vec<ipnet::IpNet> {
 
 /// Read a `usize`/`u32`/`u64` style setting, falling back on absent or
 /// unparseable input so a typo degrades to the default instead of a panic.
-fn env_parsed<T: std::str::FromStr>(key: &str, default: T) -> T {
+pub fn env_parsed<T: std::str::FromStr>(key: &str, default: T) -> T {
     std::env::var(key)
         .ok()
         .and_then(|value| value.parse().ok())

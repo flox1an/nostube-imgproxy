@@ -674,7 +674,7 @@ async fn produce_derivative(
 fn fresh_response(
     encoded: Bytes,
     mime: &str,
-    cache_path: &Path,
+    cache_path: Option<&Path>,
     coalesced: bool,
     policy: ClientCachePolicy,
 ) -> Response {
@@ -782,18 +782,13 @@ async fn handle_image_request(
             .await?
     };
 
-    let persisted_path = outcome.value.cache_path.clone();
-    let mut resp = fresh_response(
+    Ok(fresh_response(
         outcome.value.bytes,
         mime,
-        persisted_path.as_deref().unwrap_or(&cache_path),
+        outcome.value.cache_path.as_deref(),
         outcome.coalesced,
         policy,
-    );
-    if persisted_path.is_none() {
-        resp.headers_mut().remove(header::ETAG);
-    }
-    Ok(resp)
+    ))
 }
 
 /// Legacy unsigned `/thumb/{filename}` route. It remains available only while
@@ -1016,7 +1011,7 @@ async fn handle_thumb_request(
     // Decided from what this flight actually did: an HLS playlist is only
     // recognised by sniffing after the fetch, and a frame from a discovered
     // origin is served but never persisted — neither may be pinned.
-    let persisted_path = outcome.value.cache_path.clone();
+    let persisted_path = outcome.value.cache_path.as_deref();
     let fresh_policy =
         signed_expiry
             .map(ClientCachePolicy::ExpiresAt)
@@ -1026,20 +1021,13 @@ async fn handle_thumb_request(
                 ClientCachePolicy::ShortLived
             });
 
-    let mut resp = fresh_response(
+    Ok(fresh_response(
         outcome.value.bytes,
         mime,
-        persisted_path.as_deref().unwrap_or(&cache_path),
+        persisted_path,
         outcome.coalesced,
         fresh_policy,
-    );
-    if persisted_path.is_none() {
-        // A stable ETag here would let a client's `If-None-Match`
-        // short-circuit to 304 for content that was never pinned server-side
-        // and may differ on the next request.
-        resp.headers_mut().remove(header::ETAG);
-    }
-    Ok(resp)
+    ))
 }
 
 /// Serve a cached video thumbnail from the first of the request's own

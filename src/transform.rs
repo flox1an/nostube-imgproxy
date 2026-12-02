@@ -136,11 +136,7 @@ pub fn parse_rest(rest: &str) -> Result<(Directives, String), SvcError> {
                 .ok()
                 .filter(|q: &u8| (1..=100).contains(q))
                 .ok_or(SvcError::BadRequest("bad quality"))?;
-        } else if let Some(arg) = seg.strip_prefix("rs:") {
-            // Parse rs:<mode>:<w>:<h> or rt:<mode>:<w>:<h>
-            resize = parse_resize_directive(arg)?;
-        } else if let Some(arg) = seg.strip_prefix("rt:") {
-            // Alternative syntax: rt:<mode>:<w>:<h>
+        } else if let Some(arg) = seg.strip_prefix("rs:").or_else(|| seg.strip_prefix("rt:")) {
             resize = parse_resize_directive(arg)?;
         }
     }
@@ -242,9 +238,9 @@ pub fn apply_resize(
 
     match mode {
         ResizeMode::Fit => apply_resize_fit(img, target_w, target_h, limits),
-        ResizeMode::Fill => apply_resize_fill(img, target_w, target_h, limits),
-        ResizeMode::FillDown => apply_resize_fill_down(img, target_w, target_h, limits),
-        ResizeMode::Force => apply_resize_force(img, target_w, target_h, limits),
+        ResizeMode::Fill => apply_resize_fill(img, target_w, target_h, false, limits),
+        ResizeMode::FillDown => apply_resize_fill(img, target_w, target_h, true, limits),
+        ResizeMode::Force => resize_checked(img, target_w, target_h, limits),
         ResizeMode::Auto => unreachable!(), // Already resolved above
     }
 }
@@ -363,66 +359,36 @@ fn apply_resize_fit(
     resize_checked(img, new_w, new_h, limits)
 }
 
-/// Fill: Resize while keeping aspect ratio to fill the given size, with center crop
+/// Fill with a center crop; fill-down additionally prevents upscaling.
 fn apply_resize_fill(
     img: DynamicImage,
     target_w: u32,
     target_h: u32,
+    down_only: bool,
     limits: &Limits,
 ) -> Result<DynamicImage, SvcError> {
     let (w, h) = img.dimensions();
 
     // Scale to fill the box
     let scale = f32::max(target_w as f32 / w as f32, target_h as f32 / h as f32);
+    let scale = if down_only {
+        f32::min(scale, 1.0)
+    } else {
+        scale
+    };
     let new_w = (w as f32 * scale).ceil().max(1.0) as u32;
     let new_h = (h as f32 * scale).ceil().max(1.0) as u32;
 
     let resized = resize_checked(img, new_w, new_h, limits)?;
 
-    // Center crop
-    let x = (new_w.saturating_sub(target_w)) / 2;
-    let y = (new_h.saturating_sub(target_h)) / 2;
-    Ok(resized.crop_imm(x, y, target_w, target_h))
-}
-
-/// Fill-Down: Like fill, but if result is smaller, crop to maintain aspect ratio
-fn apply_resize_fill_down(
-    img: DynamicImage,
-    target_w: u32,
-    target_h: u32,
-    limits: &Limits,
-) -> Result<DynamicImage, SvcError> {
-    let (w, h) = img.dimensions();
-
-    // Scale to fill the box
-    let scale = f32::max(target_w as f32 / w as f32, target_h as f32 / h as f32);
-
-    // Don't upscale
-    let scale = f32::min(scale, 1.0);
-
-    let new_w = (w as f32 * scale).ceil().max(1.0) as u32;
-    let new_h = (h as f32 * scale).ceil().max(1.0) as u32;
-
-    let resized = resize_checked(img, new_w, new_h, limits)?;
-
-    // If smaller than target, crop to maintain aspect ratio
-    let crop_w = new_w.min(target_w);
-    let crop_h = new_h.min(target_h);
-
-    // Center crop
+    let (crop_w, crop_h) = if down_only {
+        (new_w.min(target_w), new_h.min(target_h))
+    } else {
+        (target_w, target_h)
+    };
     let x = (new_w.saturating_sub(crop_w)) / 2;
     let y = (new_h.saturating_sub(crop_h)) / 2;
     Ok(resized.crop_imm(x, y, crop_w, crop_h))
-}
-
-/// Force: Resize without keeping aspect ratio
-fn apply_resize_force(
-    img: DynamicImage,
-    target_w: u32,
-    target_h: u32,
-    limits: &Limits,
-) -> Result<DynamicImage, SvcError> {
-    resize_checked(img, target_w, target_h, limits)
 }
 
 /// Largest axis libwebp accepts (`WEBP_MAX_DIMENSION`). The `webp` crate's
@@ -758,6 +724,17 @@ mod tests {
     }
 
     #[test]
+    fn resize_aliases_preserve_order_and_errors() {
+        let d = directives("rs:fit:10:20/rt:force:30:40/plain/u");
+        assert!(matches!(d.resize.mode, ResizeMode::Force));
+        assert_eq!((d.resize.w, d.resize.h), (30, 40));
+        assert!(matches!(
+            parse_rest("rt:fit:wide:10/plain/u"),
+            Err(SvcError::BadRequest("bad width"))
+        ));
+    }
+
+    #[test]
     fn parse_rest_maps_every_supported_resize_mode() {
         assert!(matches!(
             directives("rs:fit:8:8/plain/u").resize.mode,
@@ -944,6 +921,46 @@ mod tests {
         );
         // Upscaling is forbidden, so the crop clamps to the source size.
         assert_eq!(out.dimensions(), (80, 60));
+    }
+
+    #[test]
+    fn fill_modes_preserve_center_crop_pixels() {
+        let source = DynamicImage::ImageRgba8(RgbaImage::from_fn(8, 4, |x, y| {
+            image::Rgba([x as u8 * 20, y as u8 * 40, 0, 255])
+        }));
+        let unchanged_size = resize_checked(source.clone(), 8, 4, &test_limits()).unwrap();
+        let down = resized(
+            source.clone(),
+            &Resize {
+                mode: ResizeMode::FillDown,
+                w: 2,
+                h: 6,
+            },
+        );
+        assert_eq!(down.dimensions(), (2, 4));
+        for y in 0..4 {
+            for x in 0..2 {
+                assert_eq!(down.get_pixel(x, y), unchanged_size.get_pixel(x + 3, y));
+            }
+        }
+
+        let fill = resized(
+            source.clone(),
+            &Resize {
+                mode: ResizeMode::Fill,
+                w: 3,
+                h: 3,
+            },
+        );
+        let down = resized(
+            source,
+            &Resize {
+                mode: ResizeMode::FillDown,
+                w: 3,
+                h: 3,
+            },
+        );
+        assert_eq!(fill.to_rgba8(), down.to_rgba8());
     }
 
     #[test]

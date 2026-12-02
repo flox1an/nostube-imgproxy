@@ -4,15 +4,7 @@
 //! intentional: otherwise a disconnect before the first poll leaves a `Shared`
 //! future in the map forever, retaining its captured request data.
 
-use std::{
-    collections::HashMap,
-    future::Future,
-    panic::AssertUnwindSafe,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-};
+use std::{collections::HashMap, future::Future, panic::AssertUnwindSafe, sync::Arc};
 
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use http::StatusCode;
@@ -31,12 +23,6 @@ impl From<SharedError> for SvcError {
 
 type Flight<T> = Shared<BoxFuture<'static, Result<T, SharedError>>>;
 
-#[derive(Clone)]
-struct FlightEntry<T> {
-    generation: u64,
-    flight: Flight<T>,
-}
-
 #[derive(Debug)]
 pub struct Outcome<T> {
     pub value: T,
@@ -44,8 +30,7 @@ pub struct Outcome<T> {
 }
 
 pub struct SingleFlight<T> {
-    inflight: Mutex<HashMap<String, FlightEntry<T>>>,
-    next_generation: AtomicU64,
+    inflight: Mutex<HashMap<String, Flight<T>>>,
     max_entries: usize,
 }
 
@@ -55,7 +40,6 @@ impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
     pub fn new(max_entries: usize) -> Self {
         Self {
             inflight: Mutex::new(HashMap::new()),
-            next_generation: AtomicU64::new(0),
             max_entries: max_entries.max(1),
         }
     }
@@ -68,12 +52,11 @@ impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
         let (flight, coalesced) = {
             let mut inflight = self.inflight.lock();
             if let Some(existing) = inflight.get(key) {
-                (existing.flight.clone(), true)
+                (existing.clone(), true)
             } else {
                 if inflight.len() >= self.max_entries {
                     return Err(SvcError::Overloaded);
                 }
-                let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
                 let owner = Arc::clone(self);
                 let owned_key = key.to_owned();
                 let future = work();
@@ -89,28 +72,16 @@ impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
                 }
                 .boxed()
                 .shared();
-                inflight.insert(
-                    owned_key.clone(),
-                    FlightEntry {
-                        generation,
-                        flight: flight.clone(),
-                    },
-                );
+                inflight.insert(owned_key.clone(), flight.clone());
 
                 // The driver starts the future even if the leader disconnects
                 // before awaiting it. On success, error, cancellation of every
-                // HTTP caller, or caught panic it removes only its own map
-                // generation, never a newer retry for the same key.
+                // HTTP caller, or caught panic it removes the entry. Only the
+                // driver removes entries, so no newer flight can exist yet.
                 let driver_flight = flight.clone();
                 tokio::spawn(async move {
                     let _ = driver_flight.await;
-                    let mut inflight = owner.inflight.lock();
-                    if inflight
-                        .get(&owned_key)
-                        .is_some_and(|entry| entry.generation == generation)
-                    {
-                        inflight.remove(&owned_key);
-                    }
+                    owner.inflight.lock().remove(&owned_key);
                 });
                 (flight, false)
             }
